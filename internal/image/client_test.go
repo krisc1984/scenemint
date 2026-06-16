@@ -3,6 +3,7 @@ package image
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"mime"
@@ -24,11 +25,11 @@ import (
 	"github.com/sunls24/gox/server"
 )
 
-func TestSubmitGenerationTaskUsesJSON(t *testing.T) {
+func TestSubmitGenerationTaskUsesOpenAIImagesEndpoint(t *testing.T) {
 	t.Parallel()
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/image-tasks/generations" {
+		if r.URL.Path != "/v1/images/generations" {
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-key" {
@@ -38,24 +39,28 @@ func TestSubmitGenerationTaskUsesJSON(t *testing.T) {
 			t.Fatalf("Content-Type = %q, want application/json", got)
 		}
 
-		var body taskSubmitRequest
+		var body openAIImageGenerationRequest
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("Decode request body: %v", err)
 		}
-		if body.ClientTaskID != "task-1" ||
-			body.Prompt != "quiet studio scene" ||
+		if body.Prompt != "quiet studio scene" ||
 			body.Model != "gpt-image-2" ||
-			body.Size != "1:1" {
+			body.Size != "1024x1024" {
 			t.Fatalf("unexpected request body: %+v", body)
+		}
+		if body.ExtraBody == nil {
+			t.Fatal("extra_body is missing")
+		}
+		if body.ExtraBody.ResponseFormat != "url" {
+			t.Fatalf("extra_body.response_format = %q, want url", body.ExtraBody.ResponseFormat)
+		}
+		if len(body.ExtraBody.Image) != 0 {
+			t.Fatalf("extra_body.image = %v, want empty for text generation", body.ExtraBody.Image)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(upstreamTask{
-			ID:     "task-1",
-			Status: "queued",
-			Mode:   "generation",
-			Model:  "gpt-image-2",
-			Size:   "1:1",
+		if err := json.NewEncoder(w).Encode(openAIImageGenerationResponse{
+			Data: []openAIImage{{URL: "https://example.test/image.png"}},
 		}); err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
@@ -63,21 +68,21 @@ func TestSubmitGenerationTaskUsesJSON(t *testing.T) {
 	defer ts.Close()
 
 	c := &Client{
-		taskAPIRoot: ts.URL,
-		apiKey:      "test-key",
-		http:        client.New(),
+		openAIBaseURL: ts.URL + "/v1",
+		apiKey:        "test-key",
+		http:          client.New(client.WithClient(ts.Client())),
 	}
 
 	task, err := c.submitGenerationTask(context.Background(), taskSubmitRequest{
 		ClientTaskID: "task-1",
 		Prompt:       "quiet studio scene",
 		Model:        "gpt-image-2",
-		Size:         "1:1",
-	})
+		Size:         "1024x1024",
+	}, "generation")
 	if err != nil {
 		t.Fatalf("submitGenerationTask returned error: %v", err)
 	}
-	if task.ID != "task-1" || task.Status != "queued" || task.Mode != "generation" {
+	if task.ID != "task-1" || task.Status != "completed" || task.Mode != "generation" || !task.DirectImage {
 		t.Fatalf("unexpected task: %+v", task)
 	}
 }
@@ -90,206 +95,103 @@ func testReferenceUpload(data []byte) *referenceUpload {
 	}
 }
 
-func TestSubmitEditTaskUsesMultipartFile(t *testing.T) {
+func TestSubmitGenerationTaskSendsReferenceAsDataURL(t *testing.T) {
 	t.Parallel()
 
+	imageBytes := []byte("\x89PNG\r\n\x1a\n")
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/image-tasks/edits" {
+		if r.URL.Path != "/v1/images/generations" {
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-key" {
 			t.Fatalf("Authorization = %q, want Bearer test-key", got)
 		}
-		if got := r.Header.Get("Content-Type"); !strings.HasPrefix(got, "multipart/form-data; boundary=") {
-			t.Fatalf("Content-Type = %q, want multipart/form-data", got)
-		}
-		if r.ContentLength <= 0 {
-			t.Fatalf("ContentLength = %d, want known positive length", r.ContentLength)
-		}
-		if len(r.TransferEncoding) != 0 {
-			t.Fatalf("TransferEncoding = %v, want no chunked transfer encoding", r.TransferEncoding)
-		}
-		if err := r.ParseMultipartForm(20 << 20); err != nil {
-			t.Fatalf("ParseMultipartForm: %v", err)
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Fatalf("Content-Type = %q, want application/json", got)
 		}
 
-		wantFields := map[string]string{
-			"client_task_id": "task-1",
-			"prompt":         "replace the background",
-			"model":          "gpt-image-2",
-			"size":           "1:1",
+		var body openAIImageGenerationRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("Decode request body: %v", err)
 		}
-		for name, want := range wantFields {
-			if got := r.FormValue(name); got != want {
-				t.Fatalf("%s = %q, want %q", name, got, want)
-			}
+		if body.Prompt != "replace the background" ||
+			body.Model != "gpt-image-2" ||
+			body.Size != "1024x1024" {
+			t.Fatalf("unexpected request body: %+v", body)
 		}
-		files := r.MultipartForm.File["image"]
-		if len(files) != 1 {
-			t.Fatalf("image files = %d, want 1", len(files))
+		if body.ExtraBody == nil {
+			t.Fatal("extra_body is missing")
 		}
-		if got := files[0].Filename; got != "reference.png" {
-			t.Fatalf("image filename = %q, want reference.png", got)
+		if body.ExtraBody.ResponseFormat != "url" {
+			t.Fatalf("extra_body.response_format = %q, want url", body.ExtraBody.ResponseFormat)
 		}
-		if got := files[0].Header.Get("Content-Type"); got != "image/png" {
-			t.Fatalf("image Content-Type = %q, want image/png", got)
+		if len(body.ExtraBody.Image) != 1 {
+			t.Fatalf("extra_body.image length = %d, want 1", len(body.ExtraBody.Image))
 		}
-		file, err := files[0].Open()
-		if err != nil {
-			t.Fatalf("Open image file: %v", err)
-		}
-		defer file.Close()
-		data, err := io.ReadAll(file)
-		if err != nil {
-			t.Fatalf("Read image file: %v", err)
-		}
-		if string(data) != "\x89PNG\r\n\x1a\n" {
-			t.Fatalf("image bytes = %q, want PNG header", string(data))
+		wantDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(imageBytes)
+		if body.ExtraBody.Image[0] != wantDataURI {
+			t.Fatalf("extra_body.image = %q, want %q", body.ExtraBody.Image[0], wantDataURI)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(upstreamTask{
-			ID:     "task-1",
-			Status: "queued",
-			Mode:   "edit",
-			Model:  "gpt-image-2",
-			Size:   "1:1",
+		if err := json.NewEncoder(w).Encode(openAIImageGenerationResponse{
+			Data: []openAIImage{{URL: "https://example.test/edit.png"}},
 		}); err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
 	}))
 	defer ts.Close()
 
+	dataURI, err := dataURIFromUpload(testReferenceUpload(imageBytes))
+	if err != nil {
+		t.Fatalf("dataURIFromUpload returned error: %v", err)
+	}
 	c := &Client{
-		taskAPIRoot: ts.URL,
-		apiKey:      "test-key",
-		rawHTTP:     ts.Client(),
+		openAIBaseURL: ts.URL + "/v1",
+		apiKey:        "test-key",
+		http:          client.New(client.WithClient(ts.Client())),
 	}
 
-	task, err := c.submitEditTask(context.Background(), taskSubmitRequest{
+	task, err := c.submitGenerationTask(context.Background(), taskSubmitRequest{
 		ClientTaskID: "task-1",
 		Prompt:       "replace the background",
 		Model:        "gpt-image-2",
-		Size:         "1:1",
-		imageUpload:  testReferenceUpload([]byte("\x89PNG\r\n\x1a\n")),
-	})
+		Size:         "1024x1024",
+		images:       []string{dataURI},
+	}, "edit")
 	if err != nil {
-		t.Fatalf("submitEditTask returned error: %v", err)
+		t.Fatalf("submitGenerationTask returned error: %v", err)
 	}
-	if task.ID != "task-1" || task.Status != "queued" || task.Mode != "edit" {
+	if task.ID != "task-1" || task.Status != "completed" || task.Mode != "edit" || !task.DirectImage {
 		t.Fatalf("unexpected task: %+v", task)
 	}
 }
 
-func TestSubmitEditTaskSendsLargeReferenceImageAsFile(t *testing.T) {
-	t.Parallel()
-
-	largeImage := bytes.Repeat([]byte{0xab}, (1024*1024)+1)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Content-Type"); !strings.HasPrefix(got, "multipart/form-data; boundary=") {
-			t.Fatalf("Content-Type = %q, want multipart/form-data", got)
-		}
-		if r.ContentLength <= 0 {
-			t.Fatalf("ContentLength = %d, want known positive length", r.ContentLength)
-		}
-		if len(r.TransferEncoding) != 0 {
-			t.Fatalf("TransferEncoding = %v, want no chunked transfer encoding", r.TransferEncoding)
-		}
-		reader, err := r.MultipartReader()
-		if err != nil {
-			t.Fatalf("MultipartReader: %v", err)
-		}
-
-		var foundImage bool
-		for {
-			part, err := reader.NextPart()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("NextPart: %v", err)
-			}
-			if part.FormName() != "image" {
-				_, _ = io.Copy(io.Discard, part)
-				continue
-			}
-			foundImage = true
-			if part.FileName() == "" {
-				t.Fatal("image part was sent as a form field, want file part")
-			}
-			if got := part.Header.Get("Content-Type"); got != "image/png" {
-				t.Fatalf("image Content-Type = %q, want image/png", got)
-			}
-			got, err := io.ReadAll(part)
-			if err != nil {
-				t.Fatalf("Read image part: %v", err)
-			}
-			if !bytes.Equal(got, largeImage) {
-				t.Fatalf("image payload length = %d, want %d", len(got), len(largeImage))
-			}
-		}
-		if !foundImage {
-			t.Fatal("image part was not sent")
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(upstreamTask{
-			ID:     "task-1",
-			Status: "queued",
-			Mode:   "edit",
-			Model:  "gpt-image-2",
-			Size:   "1:1",
-		}); err != nil {
-			t.Fatalf("Encode: %v", err)
-		}
-	}))
-	defer ts.Close()
-
-	c := &Client{
-		taskAPIRoot: ts.URL,
-		apiKey:      "test-key",
-		rawHTTP:     ts.Client(),
-	}
-
-	_, err := c.submitEditTask(context.Background(), taskSubmitRequest{
-		ClientTaskID: "task-1",
-		Prompt:       "replace the background",
-		Model:        "gpt-image-2",
-		Size:         "1:1",
-		imageUpload:  testReferenceUpload(largeImage),
-	})
-	if err != nil {
-		t.Fatalf("submitEditTask returned error: %v", err)
-	}
-}
-
-func TestSubmitEditTaskRequiresReferenceUpload(t *testing.T) {
+func TestDataURIFromUploadRequiresReferenceUpload(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name string
-		body taskSubmitRequest
+		name   string
+		upload *referenceUpload
 	}{
 		{
-			name: "missing upload",
-			body: taskSubmitRequest{},
+			name:   "missing upload",
+			upload: nil,
 		},
 		{
 			name: "nil reader",
-			body: taskSubmitRequest{
-				imageUpload: &referenceUpload{
-					Filename:    "reference.png",
-					ContentType: "image/png",
-				},
+			upload: &referenceUpload{
+				Filename:    "reference.png",
+				ContentType: "image/png",
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := (&Client{}).submitEditTask(context.Background(), tt.body)
+			_, err := dataURIFromUpload(tt.upload)
 			if err == nil {
-				t.Fatal("submitEditTask returned nil error")
+				t.Fatal("dataURIFromUpload returned nil error")
 			}
 			if got := err.Error(); !strings.Contains(got, "参考图不能为空") {
 				t.Fatalf("error = %q, want reference upload message", got)
@@ -298,7 +200,7 @@ func TestSubmitEditTaskRequiresReferenceUpload(t *testing.T) {
 	}
 }
 
-func TestSubmitEditTaskReturnsUpstreamErrorBody(t *testing.T) {
+func TestSubmitGenerationTaskReturnsUpstreamErrorBody(t *testing.T) {
 	t.Parallel()
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -308,20 +210,20 @@ func TestSubmitEditTaskReturnsUpstreamErrorBody(t *testing.T) {
 	defer ts.Close()
 
 	c := &Client{
-		taskAPIRoot: ts.URL,
-		apiKey:      "test-key",
-		rawHTTP:     ts.Client(),
+		openAIBaseURL: ts.URL + "/v1",
+		apiKey:        "test-key",
+		http:          client.New(client.WithClient(ts.Client())),
 	}
 
-	_, err := c.submitEditTask(context.Background(), taskSubmitRequest{
+	_, err := c.submitGenerationTask(context.Background(), taskSubmitRequest{
 		ClientTaskID: "task-1",
 		Prompt:       "replace the background",
-		imageUpload:  testReferenceUpload([]byte("\x89PNG\r\n\x1a\n")),
-	})
+		images:       []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n"))},
+	}, "edit")
 	if err == nil {
-		t.Fatal("submitEditTask returned nil error")
+		t.Fatal("submitGenerationTask returned nil error")
 	}
-	if got := err.Error(); !strings.Contains(got, "422 Unprocessable Entity") || !strings.Contains(got, "bad request") {
+	if got := err.Error(); !strings.Contains(got, "422") || !strings.Contains(got, "bad request") {
 		t.Fatalf("error = %q, want status and body", got)
 	}
 }
@@ -335,26 +237,28 @@ func TestGenerateSpendsCreditAfterSuccessfulSubmit(t *testing.T) {
 	}
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/image-tasks/generations" {
+		if r.URL.Path != "/v1/images/generations" {
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
-		var body map[string]any
+		var body openAIImageGenerationRequest
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("Decode request body: %v", err)
 		}
-		if got := body["prompt"]; got != "quiet studio scene" {
-			t.Fatalf("prompt = %q, want original prompt", got)
+		if body.Prompt != "quiet studio scene" {
+			t.Fatalf("prompt = %q, want original prompt", body.Prompt)
 		}
-		if _, ok := body["style"]; ok {
-			t.Fatalf("request body should not include style: %+v", body)
+		if body.Size != "1024x1024" {
+			t.Fatalf("size = %q, want 1024x1024", body.Size)
+		}
+		if body.ExtraBody == nil || body.ExtraBody.ResponseFormat != "url" {
+			t.Fatalf("unexpected extra_body: %+v", body.ExtraBody)
+		}
+		if len(body.ExtraBody.Image) != 0 {
+			t.Fatalf("extra_body.image = %v, want empty", body.ExtraBody.Image)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(upstreamTask{
-			ID:     "task-1",
-			Status: "queued",
-			Mode:   "generation",
-			Model:  "gpt-image-2",
-			Size:   "1:1",
+		if err := json.NewEncoder(w).Encode(openAIImageGenerationResponse{
+			Data: []openAIImage{{URL: "https://example.test/image.png"}},
 		}); err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
@@ -367,7 +271,7 @@ func TestGenerateSpendsCreditAfterSuccessfulSubmit(t *testing.T) {
 		apiKey:        "test-key",
 		model:         "gpt-image-2",
 		quota:         store,
-		http:          client.New(),
+		http:          client.New(client.WithClient(ts.Client())),
 	}
 
 	resp, err := c.Generate(context.Background(), GenerateRequest{
@@ -377,6 +281,9 @@ func TestGenerateSpendsCreditAfterSuccessfulSubmit(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Generate returned error: %v", err)
+	}
+	if resp.Size != "1:1" {
+		t.Fatalf("response size = %q, want 1:1", resp.Size)
 	}
 	if resp.RemainingCredits == nil || *resp.RemainingCredits != quota.DailyGrant-1 {
 		t.Fatalf("RemainingCredits = %v, want %d", resp.RemainingCredits, quota.DailyGrant-1)
@@ -395,11 +302,11 @@ const (
 	testGenerateHTTPFingerprint     = "fingerprint123"
 	testGenerateHTTPPrompt          = "replace the background"
 	testGenerateHTTPSize            = "1:1"
+	testGenerateHTTPPixelSize       = "1024x1024"
 	testGenerateHTTPModel           = "gpt-image-2"
 	testGenerateHTTPReferenceName   = "reference.png"
 	testGenerateHTTPReferenceType   = "image/png"
-	testGenerateHTTPGenerationsPath = "/api/image-tasks/generations"
-	testGenerateHTTPEditsPath       = "/api/image-tasks/edits"
+	testGenerateHTTPGenerationsPath = "/v1/images/generations"
 	testGenerateHTTPGeneratePath    = "/api/images/generate"
 	testGenerateHTTPAuthorization   = "Bearer test-key"
 	testGenerateHTTPReferenceBytes  = "\x89PNG\r\n\x1a\n"
@@ -488,41 +395,48 @@ func serveGenerateHTTP(t *testing.T, c *Client, req *http.Request) *httptest.Res
 	return rec
 }
 
+func assertAgnesImageRequest(t *testing.T, r *http.Request, wantImages int) openAIImageGenerationRequest {
+	t.Helper()
+	if r.URL.Path != testGenerateHTTPGenerationsPath {
+		t.Fatalf("unexpected path %q", r.URL.Path)
+	}
+	if got := r.Header.Get("Authorization"); got != testGenerateHTTPAuthorization {
+		t.Fatalf("Authorization = %q, want %q", got, testGenerateHTTPAuthorization)
+	}
+	if got := r.Header.Get("Content-Type"); got != echo.MIMEApplicationJSON {
+		t.Fatalf("Content-Type = %q, want %q", got, echo.MIMEApplicationJSON)
+	}
+
+	var body openAIImageGenerationRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		t.Fatalf("Decode request body: %v", err)
+	}
+	if body.Prompt != testGenerateHTTPPrompt ||
+		body.Model != testGenerateHTTPModel ||
+		body.Size != testGenerateHTTPPixelSize {
+		t.Fatalf("unexpected request body: %+v", body)
+	}
+	if body.ExtraBody == nil {
+		t.Fatal("extra_body is missing")
+	}
+	if body.ExtraBody.ResponseFormat != "url" {
+		t.Fatalf("extra_body.response_format = %q, want url", body.ExtraBody.ResponseFormat)
+	}
+	if len(body.ExtraBody.Image) != wantImages {
+		t.Fatalf("extra_body.image length = %d, want %d", len(body.ExtraBody.Image), wantImages)
+	}
+	return body
+}
+
 func TestGenerateHTTPAcceptsJSONTextGeneration(t *testing.T) {
 	t.Parallel()
 
 	store := newGenerateHTTPQuotaStore(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != testGenerateHTTPGenerationsPath {
-			t.Fatalf("unexpected path %q", r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != testGenerateHTTPAuthorization {
-			t.Fatalf("Authorization = %q, want %q", got, testGenerateHTTPAuthorization)
-		}
-		if got := r.Header.Get("Content-Type"); got != echo.MIMEApplicationJSON {
-			t.Fatalf("Content-Type = %q, want %q", got, echo.MIMEApplicationJSON)
-		}
-
-		var body taskSubmitRequest
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatalf("Decode request body: %v", err)
-		}
-		if body.ClientTaskID == "" {
-			t.Fatal("client_task_id is empty")
-		}
-		if body.Prompt != testGenerateHTTPPrompt ||
-			body.Model != testGenerateHTTPModel ||
-			body.Size != testGenerateHTTPSize {
-			t.Fatalf("unexpected request body: %+v", body)
-		}
-
+		assertAgnesImageRequest(t, r, 0)
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(upstreamTask{
-			ID:     "task-1",
-			Status: "queued",
-			Mode:   "generation",
-			Model:  testGenerateHTTPModel,
-			Size:   testGenerateHTTPSize,
+		if err := json.NewEncoder(w).Encode(openAIImageGenerationResponse{
+			Data: []openAIImage{{URL: "https://example.test/image.png"}},
 		}); err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
@@ -545,8 +459,11 @@ func TestGenerateHTTPAcceptsJSONTextGeneration(t *testing.T) {
 	if env.Code != 0 {
 		t.Fatalf("response code = %d, want 0", env.Code)
 	}
-	if env.Data.Mode != "text" || env.Data.Status != "queued" {
+	if env.Data.Mode != "text" || env.Data.Status != "completed" || env.Data.Image != "https://example.test/image.png" {
 		t.Fatalf("unexpected response data: %+v", env.Data)
+	}
+	if env.Data.Size != testGenerateHTTPSize {
+		t.Fatalf("response size = %q, want %q", env.Data.Size, testGenerateHTTPSize)
 	}
 	if env.Data.RemainingCredits == nil || *env.Data.RemainingCredits != quota.DailyGrant-1 {
 		t.Fatalf("RemainingCredits = %v, want %d", env.Data.RemainingCredits, quota.DailyGrant-1)
@@ -557,16 +474,16 @@ func TestGenerateHTTPFallsBackToSubmittedTaskFields(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name     string
-		request  func(t *testing.T) *http.Request
-		path     string
-		wantMode string
+		name       string
+		request    func(t *testing.T) *http.Request
+		wantMode   string
+		wantImages int
 	}{
 		{
-			name:     "json text generation",
-			request:  newJSONGenerateRequest,
-			path:     testGenerateHTTPGenerationsPath,
-			wantMode: "text",
+			name:       "json text generation",
+			request:    newJSONGenerateRequest,
+			wantMode:   "text",
+			wantImages: 0,
 		},
 		{
 			name: "multipart reference image",
@@ -574,8 +491,8 @@ func TestGenerateHTTPFallsBackToSubmittedTaskFields(t *testing.T) {
 				t.Helper()
 				return newMultipartGenerateRequest(t, []byte(testGenerateHTTPReferenceBytes))
 			},
-			path:     testGenerateHTTPEditsPath,
-			wantMode: "image",
+			wantMode:   "image",
+			wantImages: 1,
 		},
 	}
 
@@ -585,33 +502,14 @@ func TestGenerateHTTPFallsBackToSubmittedTaskFields(t *testing.T) {
 			t.Parallel()
 
 			store := newGenerateHTTPQuotaStore(t)
-			submittedIDs := make(chan string, 1)
+			called := make(chan struct{}, 1)
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != tt.path {
-					t.Fatalf("unexpected path %q", r.URL.Path)
-				}
-
-				var submittedID string
-				if tt.path == testGenerateHTTPGenerationsPath {
-					var body taskSubmitRequest
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-						t.Fatalf("Decode request body: %v", err)
-					}
-					submittedID = body.ClientTaskID
-				} else {
-					if err := r.ParseMultipartForm(20 << 20); err != nil {
-						t.Fatalf("ParseMultipartForm: %v", err)
-					}
-					submittedID = r.FormValue("client_task_id")
-				}
-				if strings.TrimSpace(submittedID) == "" {
-					t.Fatal("client_task_id is empty")
-				}
-				submittedIDs <- submittedID
+				assertAgnesImageRequest(t, r, tt.wantImages)
+				called <- struct{}{}
 
 				w.Header().Set("Content-Type", "application/json")
-				if err := json.NewEncoder(w).Encode(upstreamTask{
-					Status: "queued",
+				if err := json.NewEncoder(w).Encode(openAIImageGenerationResponse{
+					Data: []openAIImage{{URL: "https://example.test/image.png"}},
 				}); err != nil {
 					t.Fatalf("Encode: %v", err)
 				}
@@ -635,14 +533,13 @@ func TestGenerateHTTPFallsBackToSubmittedTaskFields(t *testing.T) {
 				t.Fatalf("response code = %d, want 0", env.Code)
 			}
 
-			var submittedID string
 			select {
-			case submittedID = <-submittedIDs:
+			case <-called:
 			case <-time.After(time.Second):
-				t.Fatal("upstream did not receive submitted task id")
+				t.Fatal("upstream was not called")
 			}
-			if env.Data.ID != submittedID {
-				t.Fatalf("response id = %q, want submitted client_task_id %q", env.Data.ID, submittedID)
+			if strings.TrimSpace(env.Data.ID) == "" {
+				t.Fatal("response id is empty")
 			}
 			if env.Data.Mode != tt.wantMode {
 				t.Fatalf("response mode = %q, want %q", env.Data.Mode, tt.wantMode)
@@ -663,61 +560,15 @@ func TestGenerateHTTPAcceptsMultipartReferenceImage(t *testing.T) {
 	store := newGenerateHTTPQuotaStore(t)
 	imageBytes := []byte(testGenerateHTTPReferenceBytes)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != testGenerateHTTPEditsPath {
-			t.Fatalf("unexpected path %q", r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != testGenerateHTTPAuthorization {
-			t.Fatalf("Authorization = %q, want %q", got, testGenerateHTTPAuthorization)
-		}
-		if got := r.Header.Get("Content-Type"); !strings.HasPrefix(got, "multipart/form-data; boundary=") {
-			t.Fatalf("Content-Type = %q, want multipart/form-data", got)
-		}
-		if err := r.ParseMultipartForm(20 << 20); err != nil {
-			t.Fatalf("ParseMultipartForm: %v", err)
-		}
-		if got := r.FormValue("client_task_id"); strings.TrimSpace(got) == "" {
-			t.Fatal("client_task_id is empty")
-		}
-		wantFields := map[string]string{
-			"prompt": testGenerateHTTPPrompt,
-			"model":  testGenerateHTTPModel,
-			"size":   testGenerateHTTPSize,
-		}
-		for name, want := range wantFields {
-			if got := r.FormValue(name); got != want {
-				t.Fatalf("%s = %q, want %q", name, got, want)
-			}
-		}
-		files := r.MultipartForm.File["image"]
-		if len(files) != 1 {
-			t.Fatalf("image files = %d, want 1", len(files))
-		}
-		if got := files[0].Filename; got != testGenerateHTTPReferenceName {
-			t.Fatalf("image filename = %q, want %q", got, testGenerateHTTPReferenceName)
-		}
-		if got := files[0].Header.Get("Content-Type"); got != testGenerateHTTPReferenceType {
-			t.Fatalf("image Content-Type = %q, want %q", got, testGenerateHTTPReferenceType)
-		}
-		file, err := files[0].Open()
-		if err != nil {
-			t.Fatalf("Open image file: %v", err)
-		}
-		defer file.Close()
-		data, err := io.ReadAll(file)
-		if err != nil {
-			t.Fatalf("Read image file: %v", err)
-		}
-		if !bytes.Equal(data, imageBytes) {
-			t.Fatalf("image bytes = %q, want %q", data, imageBytes)
+		body := assertAgnesImageRequest(t, r, 1)
+		wantDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(imageBytes)
+		if body.ExtraBody.Image[0] != wantDataURI {
+			t.Fatalf("extra_body.image = %q, want %q", body.ExtraBody.Image[0], wantDataURI)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(upstreamTask{
-			ID:     "task-1",
-			Status: "queued",
-			Mode:   "edit",
-			Model:  testGenerateHTTPModel,
-			Size:   testGenerateHTTPSize,
+		if err := json.NewEncoder(w).Encode(openAIImageGenerationResponse{
+			Data: []openAIImage{{URL: "https://example.test/edit.png"}},
 		}); err != nil {
 			t.Fatalf("Encode: %v", err)
 		}
@@ -740,8 +591,11 @@ func TestGenerateHTTPAcceptsMultipartReferenceImage(t *testing.T) {
 	if env.Code != 0 {
 		t.Fatalf("response code = %d, want 0", env.Code)
 	}
-	if env.Data.Mode != "image" || env.Data.Status != "queued" {
+	if env.Data.Mode != "image" || env.Data.Status != "completed" || env.Data.Image != "https://example.test/edit.png" {
 		t.Fatalf("unexpected response data: %+v", env.Data)
+	}
+	if env.Data.Size != testGenerateHTTPSize {
+		t.Fatalf("response size = %q, want %q", env.Data.Size, testGenerateHTTPSize)
 	}
 	if env.Data.RemainingCredits == nil || *env.Data.RemainingCredits != quota.DailyGrant-1 {
 		t.Fatalf("RemainingCredits = %v, want %d", env.Data.RemainingCredits, quota.DailyGrant-1)
@@ -798,7 +652,7 @@ func TestGenerateHTTPRefundsCreditWhenMultipartSubmitFails(t *testing.T) {
 
 	store := newGenerateHTTPQuotaStore(t)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != testGenerateHTTPEditsPath {
+		if r.URL.Path != testGenerateHTTPGenerationsPath {
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
 		http.Error(w, `{"detail":"upstream down"}`, http.StatusBadGateway)
