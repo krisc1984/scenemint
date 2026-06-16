@@ -3,6 +3,7 @@ package image
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -62,6 +63,23 @@ type referenceUpload struct {
 	Reader      io.Reader
 	Filename    string
 	ContentType string
+}
+
+// dataURIFromUpload 把参考图读取为 Data URI（data:<contentType>;base64,<...>），
+// 以便通过 Agnes 的 extra_body.image 数组以 Base64 形式提交。
+func dataURIFromUpload(upload *referenceUpload) (string, error) {
+	if upload == nil || upload.Reader == nil {
+		return "", fmt.Errorf("参考图不能为空")
+	}
+	data, err := io.ReadAll(upload.Reader)
+	if err != nil {
+		return "", err
+	}
+	contentType := strings.TrimSpace(upload.ContentType)
+	if contentType == "" {
+		contentType = "image/png"
+	}
+	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
 func NewClient(cfg *config.Config, quotaStore *quota.Store) *Client {
@@ -190,31 +208,29 @@ func (c *Client) Generate(ctx context.Context, req GenerateRequest) (GenerateRes
 	}
 
 	mode := "text"
-	var task upstreamTask
-	if req.referenceUpload == nil {
-		task, err = c.submitGenerationTask(ctx, taskSubmitRequest{
-			ClientTaskID: id,
-			Prompt:       prompt,
-			Model:        c.model,
-			Size:         normalized.Size,
-		})
-	} else {
-		mode = "image"
-		task, err = c.submitEditTask(ctx, taskSubmitRequest{
-			ClientTaskID: id,
-			Prompt:       prompt,
-			Model:        c.model,
-			Size:         normalized.Size,
-			imageUpload:  req.referenceUpload,
-		})
+	submitReq := taskSubmitRequest{
+		ClientTaskID: id,
+		Prompt:       prompt,
+		Model:        c.model,
+		Size:         pixelSizeOf(normalized.Size),
 	}
+	if req.referenceUpload != nil {
+		mode = "image"
+		dataURI, err := dataURIFromUpload(req.referenceUpload)
+		if err != nil {
+			_ = spend.Refund()
+			return GenerateResponse{}, server.ErrMsg("参考图读取失败").WithErr(err)
+		}
+		submitReq.images = []string{dataURI}
+	}
+	task, err := c.submitGenerationTask(ctx, submitReq, mode)
 	if err != nil {
 		_ = spend.Refund()
 		return GenerateResponse{}, server.ErrMsg("图片任务提交失败").WithErr(err)
 	}
 	task.ID = pickString(task.ID, id)
 	task.Mode = pickString(task.Mode, mode)
-	task.Size = pickString(task.Size, normalized.Size)
+	task.Size = normalized.Size
 
 	resp := c.taskResponse(task)
 	resp.Prompt = prompt

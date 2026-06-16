@@ -1,8 +1,11 @@
 # Go
 /scenemint
+/scenemint.exe
+/scenemint.exe~
 /tmp/
 /storage/
 /data/
+/logs/
 
 # Frontend
 /web/node_modules/
